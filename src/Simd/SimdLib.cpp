@@ -1486,7 +1486,12 @@ SIMD_API void SimdBgrToMipiBayer(const uint8_t * bgr, size_t width, size_t heigh
         default: assert(0); return;
         }
     }
-    Base::BgrToMipiBayer(bgr, width, height, bgrStride, bayer, bayerFormat, depth);
+#ifdef SIMD_AVX2_ENABLE
+    if (Avx2::Enable && width >= Avx2::A)
+        Avx2::BgrToMipiBayer(bgr, width, height, bgrStride, bayer, bayerFormat, depth);
+    else
+#endif
+        Base::BgrToMipiBayer(bgr, width, height, bgrStride, bayer, bayerFormat, depth);
 }
 
 SIMD_API void SimdBgrToBgra(const uint8_t *bgr, size_t width, size_t height, size_t bgrStride, uint8_t *bgra, size_t bgraStride, uint8_t alpha)

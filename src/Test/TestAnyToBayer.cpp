@@ -92,22 +92,22 @@ namespace Test
             { SimdMipiRaw10, 4, 5 }, { SimdMipiRaw12, 2, 3 }, { SimdMipiRaw14, 4, 7 }, { SimdMipiRaw20, 2, 5 }
         };
         for (const auto & layout : layouts)
+        for (size_t width : { 32 - layout.groupPixels, size_t(32), size_t(64), 64 + layout.groupPixels })
         {
             const SimdMipiRawDepth depth = layout.depth;
             const size_t groupPixels = layout.groupPixels, groupBytes = layout.groupBytes;
-            const size_t width = groupPixels == 2 ? 34 : 36;
             const size_t stride = width / groupPixels * groupBytes;
-            View src(width, height, View::Bgr24), rgb(width, height, View::Rgb24);
+            View src(width, height, View::Bgr24), rgb(width + 1, height, View::Rgb24);
             FillRandom(src);
-            SimdBgrToRgb(src.data, width, height, src.stride, rgb.data, rgb.stride);
+            SimdBgrToRgb(src.data, width, height, src.stride, rgb.data + 3, rgb.stride);
             for (View::Format format = View::BayerGrbg; format <= View::BayerBggr; format = View::Format(format + 1))
             {
                 View raw8(width, height, format);
-                SimdBgrToBayer(src.data, width, height, src.stride, raw8.data, raw8.stride, SimdPixelFormatType(format));
-                std::vector<uint8_t> expected(stride * height + 3, guard), actual = expected;
+                Simd::Base::BgrToBayer(src.data, width, height, src.stride, raw8.data, raw8.stride, SimdPixelFormatType(format));
+                std::vector<uint8_t> expected(1 + stride * height + 32, guard), actual = expected;
                 for (size_t row = 0; row < height; ++row)
                 {
-                    uint8_t * dst = expected.data() + row * stride;
+                    uint8_t * dst = expected.data() + 1 + row * stride;
                     for (size_t byte = 0; byte < stride; ++byte)
                         dst[byte] = 0;
                     for (size_t pixel = 0; pixel < width; ++pixel)
@@ -119,12 +119,13 @@ namespace Test
                 for (SimdRgbOrderType order : { SimdBgr, SimdRgb })
                 {
                     const View & input = order == SimdBgr ? src : rgb;
+                    const uint8_t * data = input.data + (order == SimdRgb ? 3 : 0);
                     std::fill(actual.begin(), actual.end(), guard);
-                    SimdBgrToMipiBayer(input.data, width, height, input.stride, actual.data(), SimdPixelFormatType(format), depth, order);
+                    SimdBgrToMipiBayer(data, width, height, input.stride, actual.data() + 1, SimdPixelFormatType(format), depth, order);
                     if (actual != expected)
                     {
                         TEST_LOG_SS(Error, "Packed RAW" << depth << " mismatch for " << FormatDescription(format)
-                            << " with " << FormatDescription(input.format) << " input.");
+                            << " with " << FormatDescription(input.format) << " input at width " << width << ".");
                         return false;
                     }
                 }
