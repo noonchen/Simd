@@ -65,59 +65,66 @@ namespace Simd
                 Total = A * depth / 8,
                 Full = Total / A,
                 Tail = Total % A,
-                Chunks = Full + (Tail ? 1 : 0),
             };
 
-            static int Pixel(int offset)
+            static constexpr int Pixel(int offset)
             {
-                if (offset >= Total)
-                    return -1;
-                const int group = offset / Bytes, byte = offset % Bytes;
-                if (depth == SimdMipiRaw20)
-                    return byte == 0 || byte == 2 ? group * Pixels + byte / 2 : -1;
-                return byte < Pixels ? group * Pixels + byte : -1;
+                return offset >= Total ? -1
+                    : depth == SimdMipiRaw20 ? (offset % Bytes == 0 || offset % Bytes == 2 ? offset / Bytes * Pixels + offset % Bytes / 2 : -1)
+                    : (offset % Bytes < Pixels ? offset / Bytes * Pixels + offset % Bytes : -1);
             }
 
-            static void Init(__m256i* masks)
+            static constexpr int FirstPixel(int offset, int end)
             {
-                for (int chunk = 0; chunk < Chunks; ++chunk)
-                {
-                    SIMD_ALIGNED(32) int32_t permute[8];
-                    SIMD_ALIGNED(32) int8_t shuffle[32];
-                    for (int half = 0; half < 2; ++half)
-                    {
-                        const int offset = chunk * A + half * 16;
-                        int first = A;
-                        for (int i = 0; i < 16; ++i)
-                            if (Pixel(offset + i) >= 0)
-                                first = Min(first, Pixel(offset + i));
-                        const int dword = first == A ? 0 : Min(first / 4, 4);
-                        for (int i = 0; i < 4; ++i)
-                            permute[half * 4 + i] = dword + i;
-                        for (int i = 0; i < 16; ++i)
-                        {
-                            const int pixel = Pixel(offset + i);
-                            assert(pixel < 0 || (pixel >= dword * 4 && pixel < dword * 4 + 16));
-                            shuffle[half * 16 + i] = int8_t(pixel < 0 ? -1 : pixel - dword * 4);
-                        }
-                    }
-                    masks[2 * chunk + 0] = _mm256_load_si256((__m256i*)permute);
-                    masks[2 * chunk + 1] = _mm256_load_si256((__m256i*)shuffle);
-                }
+                return offset == end ? -1 : Pixel(offset) >= 0 ? Pixel(offset) : FirstPixel(offset + 1, end);
             }
 
-            static SIMD_INLINE __m256i Chunk(__m256i bayer, const __m256i* masks, int chunk)
+            static constexpr int Dword(int pixel)
             {
-                return _mm256_shuffle_epi8(_mm256_permutevar8x32_epi32(bayer, masks[2 * chunk + 0]), masks[2 * chunk + 1]);
+                return pixel < 0 ? 0 : pixel / 4 > 4 ? 4 : pixel / 4;
             }
 
-            static SIMD_INLINE void Store(uint8_t* dst, __m256i bayer, const __m256i* masks)
+            static constexpr int8_t ShuffleIndex(int offset, int dword)
             {
-                for (int chunk = 0; chunk < Full; ++chunk)
-                    _mm256_storeu_si256((__m256i*)(dst + chunk * A), Chunk(bayer, masks, chunk));
+                return Pixel(offset) < 0 ? -1 : int8_t(Pixel(offset) - 4 * dword);
+            }
+
+            static constexpr bool FitsLane(int offset, int end, int dword)
+            {
+                return offset == end || ((Pixel(offset) < 0 || (ShuffleIndex(offset, dword) >= 0 && ShuffleIndex(offset, dword) < 16))
+                    && FitsLane(offset + 1, end, dword));
+            }
+
+            template<int chunk> static SIMD_INLINE __m256i Chunk(__m256i bayer)
+            {
+                constexpr int lo = chunk * A, hi = lo + 16;
+                constexpr int d0 = Dword(FirstPixel(lo, hi)), d1 = Dword(FirstPixel(hi, hi + 16));
+                static_assert(FitsLane(lo, hi, d0) && FitsLane(hi, hi + 16, d1), "MIPI Bayer shuffle must stay within each lane");
+
+                // Use scalar constexpr data: AVX2 intrinsics are not constexpr.
+                alignas(32) static constexpr int32_t permute[8] = { d0, d0 + 1, d0 + 2, d0 + 3, d1, d1 + 1, d1 + 2, d1 + 3 };
+                alignas(32) static constexpr int8_t shuffle[32] = {
+                    ShuffleIndex(lo + 0, d0), ShuffleIndex(lo + 1, d0), ShuffleIndex(lo + 2, d0), ShuffleIndex(lo + 3, d0),
+                    ShuffleIndex(lo + 4, d0), ShuffleIndex(lo + 5, d0), ShuffleIndex(lo + 6, d0), ShuffleIndex(lo + 7, d0),
+                    ShuffleIndex(lo + 8, d0), ShuffleIndex(lo + 9, d0), ShuffleIndex(lo + 10, d0), ShuffleIndex(lo + 11, d0),
+                    ShuffleIndex(lo + 12, d0), ShuffleIndex(lo + 13, d0), ShuffleIndex(lo + 14, d0), ShuffleIndex(lo + 15, d0),
+                    ShuffleIndex(hi + 0, d1), ShuffleIndex(hi + 1, d1), ShuffleIndex(hi + 2, d1), ShuffleIndex(hi + 3, d1),
+                    ShuffleIndex(hi + 4, d1), ShuffleIndex(hi + 5, d1), ShuffleIndex(hi + 6, d1), ShuffleIndex(hi + 7, d1),
+                    ShuffleIndex(hi + 8, d1), ShuffleIndex(hi + 9, d1), ShuffleIndex(hi + 10, d1), ShuffleIndex(hi + 11, d1),
+                    ShuffleIndex(hi + 12, d1), ShuffleIndex(hi + 13, d1), ShuffleIndex(hi + 14, d1), ShuffleIndex(hi + 15, d1),
+                };
+                return _mm256_shuffle_epi8(_mm256_permutevar8x32_epi32(bayer, _mm256_load_si256((const __m256i*)permute)),
+                    _mm256_load_si256((const __m256i*)shuffle));
+            }
+
+            static SIMD_INLINE void Store(uint8_t* dst, __m256i bayer)
+            {
+                _mm256_storeu_si256((__m256i*)dst, Chunk<0>(bayer));
+                if (Full == 2)
+                    _mm256_storeu_si256((__m256i*)(dst + A), Chunk<1>(bayer));
                 if (Tail)
                 {
-                    const __m256i last = Chunk(bayer, masks, Full);
+                    const __m256i last = Chunk<Full>(bayer);
                     uint8_t* tail = dst + Full * A;
                     if (Tail >= 16)
                         _mm_storeu_si128((__m128i*)tail, _mm256_castsi256_si128(last));
@@ -129,12 +136,12 @@ namespace Simd
             }
         };
 
-        template<int depth, bool align> SIMD_INLINE void StoreBayer(uint8_t* dst, __m256i bayer, const __m256i* pack)
+        template<int depth, bool align> SIMD_INLINE void StoreBayer(uint8_t* dst, __m256i bayer)
         {
             if (depth == 8)
                 Store<align>((__m256i*)dst, bayer);
             else
-                MipiBayerPack<depth>::Store(dst, bayer, pack);
+                MipiBayerPack<depth>::Store(dst, bayer);
         }
 
         // Process one row of 32 Bayer pixels from 96 bytes of BGR input.
@@ -162,7 +169,7 @@ namespace Simd
         // Each vec_k produces non-zero values at specific output positions in both
         // the lower and upper output lanes, and the three results are OR'd together.
         template <int format, int row, bool align, int depth>
-        SIMD_INLINE void BgrToBayer(const uint8_t* bgr, uint8_t* bayer, const __m256i shuffle[4][2][3], const __m256i* pack)
+        SIMD_INLINE void BgrToBayer(const uint8_t* bgr, uint8_t* bayer, const __m256i shuffle[4][2][3])
         {
             const __m256i bgr0 = Load<align>((__m256i*)bgr + 0);
             const __m256i bgr1 = Load<align>((__m256i*)bgr + 1);
@@ -176,7 +183,7 @@ namespace Simd
             const __m256i bayer1 = _mm256_shuffle_epi8(vec1, shuffle[format][row][1]);
             const __m256i bayer2 = _mm256_shuffle_epi8(vec2, shuffle[format][row][2]);
 
-            StoreBayer<depth, align>(bayer, _mm256_or_si256(_mm256_or_si256(bayer0, bayer1), bayer2), pack);
+            StoreBayer<depth, align>(bayer, _mm256_or_si256(_mm256_or_si256(bayer0, bayer1), bayer2));
         }
 
         template <int format, bool align, int depth>
@@ -208,23 +215,19 @@ namespace Simd
                 }
             };
 
-            __m256i pack[6];
-            if (depth != 8)
-                MipiBayerPack<depth>::Init(pack);
-
             for (size_t row = 0; row < height; row += 2)
             {
                 for (size_t col = 0, offset = 0; col < alignedWidth; col += A, offset += 3 * A)
-                    BgrToBayer<format, 0, align, depth>(bgr + offset, bayer + col * depth / 8, shuffle, pack);
+                    BgrToBayer<format, 0, align, depth>(bgr + offset, bayer + col * depth / 8, shuffle);
                 if (alignedWidth != width)
-                    BgrToBayer<format, 0, false, depth>(bgr + 3 * (width - A), bayer + (width - A) * depth / 8, shuffle, pack);
+                    BgrToBayer<format, 0, false, depth>(bgr + 3 * (width - A), bayer + (width - A) * depth / 8, shuffle);
                 bgr += bgrStride;
                 bayer += bayerStride;
 
                 for (size_t col = 0, offset = 0; col < alignedWidth; col += A, offset += 3 * A)
-                    BgrToBayer<format, 1, align, depth>(bgr + offset, bayer + col * depth / 8, shuffle, pack);
+                    BgrToBayer<format, 1, align, depth>(bgr + offset, bayer + col * depth / 8, shuffle);
                 if (alignedWidth != width)
-                    BgrToBayer<format, 1, false, depth>(bgr + 3 * (width - A), bayer + (width - A) * depth / 8, shuffle, pack);
+                    BgrToBayer<format, 1, false, depth>(bgr + 3 * (width - A), bayer + (width - A) * depth / 8, shuffle);
                 bgr += bgrStride;
                 bayer += bayerStride;
             }
